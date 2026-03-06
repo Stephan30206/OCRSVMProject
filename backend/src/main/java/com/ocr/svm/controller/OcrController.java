@@ -124,9 +124,12 @@ public class OcrController {
                     "recallPerClass",    m.recallPerClass(),
                     "f1PerClass",        m.f1PerClass()
             ));
+        } catch (IllegalStateException e) {
+            return ResponseEntity.badRequest()
+                    .body(Map.of("error", e.getMessage(), "success", false));
         } catch (Exception e) {
             return ResponseEntity.internalServerError()
-                    .body(Map.of("error", e.getMessage()));
+                    .body(Map.of("error", "Erreur lors de l'évaluation: " + e.getMessage()));
         }
     }
 

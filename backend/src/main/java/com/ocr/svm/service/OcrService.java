@@ -26,7 +26,11 @@ public class OcrService {
     private final List<double[]> trainingFeatures = new ArrayList<>();
     private final List<Integer>  trainingLabels   = new ArrayList<>();
 
-    private static final String[] DIGIT_LABELS = {"0","1","2","3","4","5","6","7","8","9"};
+    private static final String[] LABELS = {
+            "0","1","2","3","4","5","6","7","8","9",
+            "A","B","C","D","E","F","G","H","I","J","K","L","M",
+            "N","O","P","Q","R","S","T","U","V","W","X","Y","Z"
+    };
 
     @PostConstruct
     public void initialize() {
@@ -40,19 +44,19 @@ public class OcrService {
 
     // ── Ajouter un échantillon d'entraînement ──────────────────────
     public AddSampleResult addSample(byte[] imageBytes, int label) throws IOException {
-        if (label < 0 || label > 9) {
-            throw new IllegalArgumentException("Label invalide: " + label + " (doit être 0-9)");
+        if (label < 0 || label >= LABELS.length) {
+            throw new IllegalArgumentException("Label invalide: " + label + " (doit être entre 0 et " + (LABELS.length - 1) + ")");
         }
 
         double[] features = preprocessingService.imageToFeatureVector(imageBytes);
         trainingFeatures.add(features);
         trainingLabels.add(label);
 
-        System.out.println("✅ Échantillon ajouté — label: " + label
+        System.out.println("✅ Échantillon ajouté — label: " + LABELS[label]
                 + " | total: " + trainingFeatures.size());
 
         // Compter par classe
-        int[] counts = new int[10];
+        int[] counts = new int[LABELS.length];
         for (int l : trainingLabels) counts[l]++;
 
         return new AddSampleResult(
@@ -104,9 +108,9 @@ public class OcrService {
         checkModel();
         double[] features   = preprocessingService.imageToFeatureVector(imageBytes);
         int      prediction = svmModel.predict(features);
-        double[] scores     = svmModel.predictScores(features);
+        double[] scores     = svmModel.predictScores(features, LABELS.length);
         double   confidence = computeConfidence(scores, prediction);
-        return new PredictionResult(DIGIT_LABELS[prediction], prediction, confidence, scores);
+        return new PredictionResult(LABELS[prediction], prediction, confidence, scores);
     }
 
     // ── Prédiction multi-caractères ────────────────────────────────
@@ -118,8 +122,9 @@ public class OcrService {
 
         for (double[] features : list) {
             int    pred = svmModel.predict(features);
-            double conf = computeConfidence(svmModel.predictScores(features), pred);
-            sb.append(DIGIT_LABELS[pred]);
+            double[] scores = svmModel.predictScores(features, LABELS.length);
+            double conf = computeConfidence(scores, pred);
+            sb.append(LABELS[pred]);
             totalConf += conf;
         }
 
@@ -130,7 +135,7 @@ public class OcrService {
     // ── Évaluation sur données d'entraînement ─────────────────────
     public ModelMetrics evaluateOnTrainingData(double[][] X, int[] y) {
         checkModel();
-        int n = X.length, correct = 0, numClasses = 10;
+        int n = X.length, correct = 0, numClasses = LABELS.length;
         int[][] cm = new int[numClasses][numClasses];
         int[] tp = new int[numClasses];
         int[] fp = new int[numClasses];
@@ -162,11 +167,17 @@ public class OcrService {
 
     // ── Évaluation publique ────────────────────────────────────────
     public ModelMetrics evaluateModel() {
-        if (!modelTrained || trainingFeatures.isEmpty()) {
-            throw new IllegalStateException("Aucune donnée disponible pour l'évaluation.");
+        if (!modelTrained) {
+            throw new IllegalStateException("Modèle non entraîné. Entraînez-le avant d'évaluer.");
         }
+
+        if (trainingFeatures.isEmpty()) {
+            throw new IllegalStateException("Aucune donnée locale disponible pour l'évaluation. Veuillez ajouter des échantillons manuellement.");
+        }
+
         double[][] X = trainingFeatures.toArray(new double[0][]);
         int[] y = trainingLabels.stream().mapToInt(Integer::intValue).toArray();
+
         return evaluateOnTrainingData(X, y);
     }
 
@@ -179,7 +190,7 @@ public class OcrService {
 
     // ── Infos sur les données collectées ─────────────────────────
     public DatasetInfo getDatasetInfo() {
-        int[] counts = new int[10];
+        int[] counts = new int[LABELS.length];
         for (int l : trainingLabels) counts[l]++;
         return new DatasetInfo(trainingFeatures.size(), counts);
     }
@@ -192,10 +203,27 @@ public class OcrService {
     }
 
     private double computeConfidence(double[] scores, int pred) {
-        double max = scores[pred], sumExp = 0;
+        if (scores == null || scores.length == 0) return 0;
+
+        // Les scores sont des nombres de votes.
+        // Pour k classes, le max possible est k-1.
+        // On va amplifier la différence pour que les scores élevés soient plus proches de 100%
+        double max = scores[pred];
+        double temperature = 0.5; // Plus bas = plus "sharp"
+
+        double sumExp = 0;
         double[] exp = new double[scores.length];
-        for (int i = 0; i < scores.length; i++) { exp[i] = Math.exp(scores[i]-max); sumExp += exp[i]; }
-        return sumExp == 0 ? 0 : exp[pred] / sumExp;
+        for (int i = 0; i < scores.length; i++) {
+            exp[i] = Math.exp((scores[i] - max) / temperature);
+            sumExp += exp[i];
+        }
+
+        double conf = sumExp == 0 ? 0 : exp[pred] / sumExp;
+
+        // Si le modèle a beaucoup de votes pour une classe, on booste la confiance
+        // car le vote SVM est très explicite
+        double voteRatio = max / (scores.length - 1);
+        return Math.min(0.9999, conf * (0.8 + 0.2 * voteRatio));
     }
 
     private double avg(double[] a) {
@@ -205,10 +233,8 @@ public class OcrService {
     private void saveModel() {
         try {
             new File(modelPath).getParentFile().mkdirs();
-            try (ObjectOutputStream oos = new ObjectOutputStream(new FileOutputStream(modelPath))) {
-                oos.writeObject(svmModel);
-                System.out.println("✅ Modèle sauvegardé: " + modelPath);
-            }
+            svmModel.saveModel(modelPath);
+            System.out.println("✅ Modèle sauvegardé: " + modelPath);
         } catch (IOException e) {
             System.err.println("⚠️ Sauvegarde échouée: " + e.getMessage());
         }
@@ -217,15 +243,18 @@ public class OcrService {
     private boolean loadModel() {
         File f = new File(modelPath);
         if (!f.exists()) return false;
-        try (ObjectInputStream ois = new ObjectInputStream(new FileInputStream(f))) {
-            svmModel = (SVMClassifier) ois.readObject();
+        try {
+            svmModel = new SVMClassifier();
+            svmModel.loadModel(modelPath);
             return true;
-        } catch (Exception e) { return false; }
+        } catch (Exception e) {
+            System.err.println("⚠️ Chargement échoué: " + e.getMessage());
+            return false;
+        }
     }
 
     public boolean isModelTrained() { return modelTrained; }
 
-    // ── Records DTOs ──────────────────────────────────────────────
     public record PredictionResult(String character, int classIndex,
                                    double confidence, double[] scores) {}
     public record MultiCharPredictionResult(String text, int numCharacters,
@@ -234,8 +263,10 @@ public class OcrService {
                                  double accuracy, double precision,
                                  double recall, double f1Score,
                                  int[][] confusionMatrix) {}
-    public record ModelMetrics(double accuracy, double precision,
-                               double recall, double f1Score,
+    public record ModelMetrics(double accuracy,
+                               double precision,
+                               double recall,
+                               double f1Score,
                                int[][] confusionMatrix,
                                double[] precisionPerClass,
                                double[] recallPerClass,

@@ -76,10 +76,14 @@ public class SVMClassifier implements Serializable {
 
     /**
      * Retourne les scores de décision pour chaque classe
+     * @param totalPossibleClasses Nombre total de classes possibles (ex: 36 pour 0-9 + A-Z)
      */
-    public double[] predictScores(double[] x) {
+    public double[] predictScores(double[] x, int totalPossibleClasses) {
+        if (model == null) {
+            throw new IllegalStateException("Modèle SVM non chargé");
+        }
         int numClasses = svm.svm_get_nr_class(model);
-        double[] scores = new double[10]; // toujours 10 classes (0-9)
+        double[] scores = new double[totalPossibleClasses];
 
         svm_node[] nodes = toNodes(x);
 
@@ -109,6 +113,13 @@ public class SVMClassifier implements Serializable {
         }
 
         return scores;
+    }
+
+    /**
+     * Rétrocompatibilité pour 10 classes (0-9)
+     */
+    public double[] predictScores(double[] x) {
+        return predictScores(x, 10);
     }
 
     /**
@@ -156,7 +167,10 @@ public class SVMClassifier implements Serializable {
         return nodes;
     }
 
-    public int getNumClasses() { return 10; }
+    public int getNumClasses() {
+        if (model == null) return 0;
+        return svm.svm_get_nr_class(model);
+    }
 
     /**
      * Méthode pour sauvegarder le modèle dans un fichier
